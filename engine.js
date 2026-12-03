@@ -57,8 +57,9 @@ function topRun(pile, rank) {
 
 // What would playing `card` (from seat p) take right now? Pure — no mutation.
 // Returns null when there is no external match (the card would trail).
-// External = a ground-pile top (any player's, incl. your own pile) or,
-// in a 2-player game only, the opponent collection's top run (a steal).
+// External = a ground-pile top (any player's, incl. your own pile) or
+// ANY opponent's collection top run (a steal — at every player count;
+// if several opponents' tops match, all of them are stolen).
 function computeTake(state, p, card) {
   const n = state.players.length;
   const groundTakes = [];
@@ -66,16 +67,18 @@ function computeTake(state, p, card) {
     const t = topOf(state.players[i].ground);
     if (t && t.rank === card.rank) groundTakes.push({ seat: i, card: t });
   }
-  let stealRun = [];
-  if (n === 2) {
-    const opp = state.players[1 - p];
-    const t = topOf(opp.collection);
-    if (t && t.rank === card.rank) stealRun = topRun(opp.collection, card.rank);
+  const steals = [];
+  for (let o = 0; o < n; o++) {
+    if (o === p) continue;
+    const t = topOf(state.players[o].collection);
+    if (t && t.rank === card.rank) steals.push({ seat: o, cards: topRun(state.players[o].collection, card.rank) });
   }
+  const stealRun = [];
+  for (const s of steals) stealRun.push(...s.cards);
   if (!groundTakes.length && !stealRun.length) return null;
   // Own collection may join ONLY because an external match happened.
   const ownRun = topRun(state.players[p].collection, card.rank);
-  return { groundTakes, stealRun, ownRun };
+  return { groundTakes, stealRun, steals, ownRun };
 }
 
 // Remove any rank that now holds all 4 distinct suits (as 4 distinct
@@ -190,7 +193,7 @@ function resolvePlay(state, p, cardId) {
 
   const event = {
     player: p, card, kind: "trail",
-    captured: 0, fromGround: 0, stolen: 0, ownJoined: 0, shallas: [],
+    captured: 0, fromGround: 0, stolen: 0, steals: [], ownJoined: 0, shallas: [],
   };
 
   if (take) {
@@ -201,13 +204,14 @@ function resolvePlay(state, p, cardId) {
       pile.pop(); // the matched top card
       batch.push(gt.card);
     }
-    // 2) The stolen run (2P), popped top-first.
-    if (take.stealRun.length) {
-      const opp = state.players[1 - p];
-      for (let i = 0; i < take.stealRun.length; i++) opp.collection.pop();
-      const stolenIds = new Set(take.stealRun.map((c) => c.id));
-      opp.lastTake = opp.lastTake.filter((c) => !stolenIds.has(c.id));
-      batch.push(...take.stealRun);
+    // 2) The stolen runs — every victim in seat order, each run popped
+    // top-first and trimmed out of that victim's lastTake by card id.
+    for (const st of take.steals) {
+      const victim = state.players[st.seat];
+      for (let i = 0; i < st.cards.length; i++) victim.collection.pop();
+      const stolenIds = new Set(st.cards.map((c) => c.id));
+      victim.lastTake = victim.lastTake.filter((c) => !stolenIds.has(c.id));
+      batch.push(...st.cards);
     }
     // 3) Your own collection's top run joins the take.
     if (take.ownRun.length) {
@@ -222,6 +226,7 @@ function resolvePlay(state, p, cardId) {
     event.kind = take.stealRun.length ? "steal" : "capture";
     event.fromGround = take.groundTakes.length;
     event.stolen = take.stealRun.length;
+    event.steals = take.steals.map((s) => ({ seat: s.seat, n: s.cards.length }));
     event.ownJoined = take.ownRun.length;
     event.captured = event.fromGround + event.stolen;
     event.shallas = extractShallas(state, p, false);

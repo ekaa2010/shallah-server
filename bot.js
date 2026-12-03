@@ -2,8 +2,9 @@
 // شلّح — computer players for online rooms (bot-fill seats and the
 // turn-timer auto-play). A port of the local game's simple AI:
 // prefer captures (most cards taken; prefer completing a shalla; prefer
-// stealing in 2P), otherwise trail a card that doesn't hand the next
-// player an easy match when avoidable, else a random legal card.
+// stealing from any opponent's collection), otherwise trail a card that
+// doesn't hand the next player an easy match when avoidable, else a
+// random legal card.
 // The bot only CHOOSES a card; engine.resolvePlay executes it exactly
 // like a human's play.
 const engine = require("./engine");
@@ -33,9 +34,13 @@ function scoreTrail(state, p, card) {
   const n = state.players.length;
   let s = Math.random() * 3;
   // Don't hand the next player a ready capture: if your trailed rank is
-  // the top of their collection (2P) they are hunting that rank.
-  if (n === 2) {
-    const oppTop = topOf(state.players[1 - p].collection);
+  // the top of ANY opponent's collection they are hunting that rank —
+  // at any player count, playing that rank lets them take your trailed
+  // card as the external match that also unlocks their own top run.
+  // The penalty stacks per matching opponent.
+  for (let i = 0; i < n; i++) {
+    if (i === p) continue;
+    const oppTop = topOf(state.players[i].collection);
     if (oppTop && oppTop.rank === card.rank) s -= 6;
   }
   // Don't trail a rank another ground pile already shows on top.

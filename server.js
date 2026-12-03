@@ -11,6 +11,7 @@ const { WebSocketServer } = require("ws");
 const engine = require("./engine");
 const bot = require("./bot");
 const recordsModule = require("./records");
+const { chatBlocked } = require("./chatfilter");
 // Trusted match records (Supabase): fully inert unless SUPABASE_URL +
 // SUPABASE_SERVICE_KEY are set in the environment — see records.js and
 // RECORDS_NOTES.md. The service key lives ONLY in the server
@@ -168,6 +169,14 @@ function broadcastLobby(room) {
 }
 
 function seatOf(room, ws) { return room.seats.findIndex((s) => s.ws === ws); }
+
+// Send the same object to every seat's socket (chat) — unlike broadcast(),
+// which builds a per-seat game state for each viewer.
+function broadcastAll(room, obj) {
+  room.seats.forEach((s) => { if (s.ws) send(s.ws, obj); });
+}
+// The WebRTC signaling kinds the client sends inside {t:"rtc"} payloads.
+const RTC_KINDS = ["hello", "voice-on", "voice-off", "offer", "answer", "ice", "candidate"];
 
 // ---- Accounts: attach a validated Supabase identity to a seat ----
 // The v2 client sends its Supabase access token (authToken) with the
@@ -438,6 +447,42 @@ wss.on("connection", (ws, req) => {
     const room = myRoom;
     const seat = seatOf(room, ws);
     if (seat < 0) return err("مش لاقي مقعدك.", "no-seat");
+
+    if (m.t === "chat") {
+      const text = String(m.text || "").trim().slice(0, 200);
+      if (!text) return;
+      // Chat moderation (rashed 2026-12-03): no links, no profanity. The
+      // message is dropped and only the sender is told why.
+      const blocked = chatBlocked(text);
+      if (blocked) return err("🚫 الرسالة دي مينفعش تتبعت في الشات — الروابط والألفاظ الخارجة ممنوعة.", "chat-blocked");
+      const now = Date.now();
+      if (room.lastChatAt && room.lastChatAt[seat] && now - room.lastChatAt[seat] < 300) return;
+      (room.lastChatAt = room.lastChatAt || {})[seat] = now;
+      broadcastAll(room, { t: "chat", seat, name: room.seats[seat].name, text });
+      return;
+    }
+
+    if (m.t === "rtc") {
+      // WebRTC voice signaling: forward the payload to one roommate. The
+      // payload shapes are the client's own and do NOT change — but the
+      // relay no longer forwards arbitrary data (khasrana audit T17): the
+      // payload must be a small object carrying one of the known signaling
+      // kinds the client actually sends (hello / voice-on / voice-off /
+      // offer / answer / ice; "candidate" is the kind the long-standing
+      // rtc test suite uses for the same ICE message).
+      const to = m.to;
+      if (!Number.isInteger(to) || to === seat || to < 0 || to >= room.size) return;
+      const data = m.data;
+      if (!data || typeof data !== "object" || Array.isArray(data)) return;
+      if (!RTC_KINDS.includes(data.kind)) return;
+      let dataLen = 0;
+      try { dataLen = JSON.stringify(data).length; } catch { return; }
+      if (dataLen >= 16384) return;
+      const target = room.seats[to];
+      if (!target || !target.ws || target.bot) return;
+      send(target.ws, { t: "rtc", from: seat, data: m.data });
+      return;
+    }
 
     if (m.t === "theme") {
       if (seat !== room.hostSeat) return;

@@ -10,6 +10,12 @@ const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 const engine = require("./engine");
 const bot = require("./bot");
+const recordsModule = require("./records");
+// Trusted match records (Supabase): fully inert unless SUPABASE_URL +
+// SUPABASE_SERVICE_KEY are set in the environment — see records.js and
+// RECORDS_NOTES.md. The service key lives ONLY in the server
+// environment: never in code, never in a repo, never in a log.
+const records = recordsModule.fromEnv();
 const BOT_LEVELS = ["easy", "medium", "hard", "pro"];
 const THEME_ID = /^[tc]([1-9]|10)$/;
 function cleanTheme(t) {
@@ -163,7 +169,66 @@ function broadcastLobby(room) {
 
 function seatOf(room, ws) { return room.seats.findIndex((s) => s.ws === ws); }
 
+// ---- Accounts: attach a validated Supabase identity to a seat ----
+// The v2 client sends its Supabase access token (authToken) with the
+// create / join / rejoin / play messages. The token itself proves
+// nothing — records.validateToken asks the Supabase Auth API who it
+// belongs to, and only that answer is trusted. The async result is
+// applied ONLY if the seat is still occupied by the same seat object
+// when it returns (seat objects are replaced wholesale on leave/join),
+// so a slow check can never stamp the previous occupant's account onto
+// a new one. Bots and token-less players simply never get a userId,
+// and therefore never produce records.
+function attachAuth(room, idx, m) {
+  if (!records.enabled) return;
+  const s = room.seats[idx];
+  if (!s || s.bot || !m || !m.authToken) return;
+  s.authToken = String(m.authToken).slice(0, 2000);
+  const seatObj = s;
+  records.validateToken(s.authToken).then((uid) => {
+    if (!uid) return;
+    if (room.seats[idx] !== seatObj) return;
+    seatObj.userId = uid;
+  }).catch(() => { });
+}
+
+// When an online match ends, write one trusted record per signed-in
+// human seat. Result semantics are SHALLAH's (highest total wins —
+// the mirror image of khasrana's reversed game):
+//   winner >= 0  — that seat won; everyone else lost.
+//   winner === -2 — tie at the top: the seats sitting on the best
+//                   total drew, the rest lost. winner_name stays null
+//                   on any tie (khasrana audit T6 convention).
+// The match_key is minted once per match in startMatch, so every
+// retry/recovery of these records re-delivers under the same key and
+// the record_match ledger applies each exactly once.
+function recordMatchResults(room, summary) {
+  if (!records.enabled || !summary || !summary.matchOver || !room.matchKey) return;
+  const totals = summary.totals || [];
+  if (!totals.length) return;
+  const winnerSeat = summary.winner;
+  const best = Math.max(...totals);
+  const players = totals.map((score, i) => ({
+    name: room.seats[i] ? room.seats[i].name : "لاعب",
+    score,
+  }));
+  const winnerName = winnerSeat >= 0 && room.seats[winnerSeat] ? room.seats[winnerSeat].name : null;
+  room.seats.forEach((s, i) => {
+    if (!s || s.bot || !s.userId) return;
+    let result;
+    if (winnerSeat >= 0) result = i === winnerSeat ? "win" : "loss";
+    else result = totals[i] === best ? "tie" : "loss";
+    records.record({
+      matchKey: room.matchKey, userId: s.userId, result, players,
+      myScore: totals[i], winnerName, mode: "online",
+    }).catch((e) => console.error("[records] record failed for seat " + i + ":", e && e.message ? e.message : e));
+  });
+}
+
 function startMatch(room) {
+  // One stable match key per match (rematches mint a fresh one), so
+  // re-delivery of this match's records is idempotent per player.
+  room.matchKey = crypto.randomUUID();
   room.state = engine.newMatch(room.seats.map((s) => s.name), room.target);
   room.summary = null;
   room.lastEvent = null;
@@ -184,6 +249,7 @@ function applyPlay(room, seat, cardId) {
     room.summary = res.cycleOver;
     room.phase = res.cycleOver.matchOver ? "matchOver" : "cycleOver";
     room.turnDeadline = null;
+    if (res.cycleOver.matchOver) recordMatchResults(room, res.cycleOver);
   }
   syncTurn(room);
   broadcast(room);
@@ -236,7 +302,13 @@ function maybeBotTurn(room) {
 const server = http.createServer((req, res) => {
   if (req.url === "/" || req.url === "/health") {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end("Shallah server OK — rooms: " + rooms.size);
+    // Trusted-records state (mirrors khasrana's health format):
+    // "records:off" while unconfigured, otherwise "records:ok" — or
+    // the DEGRADED marker while record_match is known to be missing —
+    // plus the durable pending-queue depth.
+    res.end("Shallah server OK — rooms: " + rooms.size + (records.enabled
+      ? (records.isDegraded() ? " records:DEGRADED (record_match migration missing)" : " records:ok") + " pending:" + records.pendingCount()
+      : " records:off"));
   } else { res.writeHead(404); res.end(); }
 });
 const wss = new WebSocketServer({ server, maxPayload: MAX_PAYLOAD, verifyClient });
@@ -318,10 +390,11 @@ wss.on("connection", (ws, req) => {
         turnTime: [10, 20, 30, 60].includes(m.turnSeconds) ? m.turnSeconds
           : [10, 20, 30, 60].includes(m.turnTime) ? m.turnTime : 20,
         turnTimer: null, turnDeadline: null, turnEpoch: 0,
-        seats: Array.from({ length: size }, () => ({ name: null, token: null, ws: null, connected: false, bot: false })),
-        state: null, summary: null, lastEvent: null, createdAt: Date.now(),
+        seats: Array.from({ length: size }, () => ({ name: null, token: null, ws: null, connected: false, bot: false, authToken: null, userId: null })),
+        state: null, summary: null, lastEvent: null, createdAt: Date.now(), matchKey: null,
       };
-      room.seats[0] = { name: cleanName(m.name), token: newToken(), ws, connected: true };
+      room.seats[0] = { name: cleanName(m.name), token: newToken(), ws, connected: true, authToken: null, userId: null };
+      attachAuth(room, 0, m);
       rooms.set(room.code, room);
       myRoom = room;
       send(ws, { t: "joined", code: room.code, seat: 0, token: room.seats[0].token, size });
@@ -338,7 +411,8 @@ wss.on("connection", (ws, req) => {
       if (room.phase !== "lobby") return err("اللعبة في الغرفة دي بدأت خلاص.", "started");
       const free = room.seats.findIndex((s) => !s.name);
       if (free < 0) return err("الغرفة دي كاملة.", "full");
-      room.seats[free] = { name: cleanName(m.name), token: newToken(), ws, connected: true };
+      room.seats[free] = { name: cleanName(m.name), token: newToken(), ws, connected: true, authToken: null, userId: null };
+      attachAuth(room, free, m);
       myRoom = room;
       send(ws, { t: "joined", code: room.code, seat: free, token: room.seats[free].token, size: room.size });
       broadcastLobby(room);
@@ -353,6 +427,7 @@ wss.on("connection", (ws, req) => {
       if (room.seats[idx].ws && room.seats[idx].ws !== ws) { try { room.seats[idx].ws.close(); } catch { } }
       room.seats[idx].ws = ws;
       room.seats[idx].connected = true;
+      attachAuth(room, idx, m);
       myRoom = room;
       send(ws, { t: "joined", code: room.code, seat: idx, token: room.seats[idx].token, size: room.size });
       if (room.phase === "lobby") broadcastLobby(room); else broadcast(room);
@@ -399,6 +474,7 @@ wss.on("connection", (ws, req) => {
     }
 
     if (m.t === "play") {
+      attachAuth(room, seat, m);
       if (room.phase !== "playing" || !room.state) return;
       if (room.state.turn !== seat) return err("مش دورك.", "not-turn");
       const res = applyPlay(room, seat, m.cardId);
@@ -447,7 +523,7 @@ wss.on("connection", (ws, req) => {
 
 function handleLeave(room, seat, ws) {
   if (room.phase === "lobby") {
-    room.seats[seat] = { name: null, token: null, ws: null, connected: false, bot: false };
+    room.seats[seat] = { name: null, token: null, ws: null, connected: false, bot: false, authToken: null, userId: null };
     if (room.seats.every((s) => !s.name)) { rooms.delete(room.code); return; }
     if (room.hostSeat === seat) room.hostSeat = room.seats.findIndex((s) => s.name);
     broadcastLobby(room);
@@ -474,4 +550,5 @@ setInterval(() => {
   });
 }, 30000).unref?.();
 
+records.start();
 server.listen(PORT, () => console.log("Shallah server listening on :" + PORT));

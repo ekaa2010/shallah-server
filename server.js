@@ -22,6 +22,85 @@ const PORT = process.env.PORT || 8080;
 const BOT_DELAY = process.env.BOT_DELAY_MS ? parseInt(process.env.BOT_DELAY_MS, 10) : 900;
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
+// ---- Origin allowlist (mirrors khasrana-server's audit-T8 policy) ----
+// The game is served from GitHub Pages and from inside the Android app
+// (file:// WebView); local test clients connect from localhost. Browser
+// connections from any other origin are refused at the handshake (403).
+// To allow a future custom domain, add its exact origin (scheme + host,
+// no path) to ALLOWED_ORIGINS — one line.
+const ALLOWED_ORIGINS = [
+  "https://ekaa2010.github.io",
+  "https://shallah-server.onrender.com",
+];
+function verifyClient(info, cb) {
+  const origin = info.origin || (info.req && info.req.headers ? info.req.headers.origin : null);
+  // No Origin header at all (native tooling, the Node test suites) is allowed.
+  if (!origin) return cb(true);
+  // Android WebView serialises the opaque file:// origin as the literal
+  // string "null" on WebSocket handshakes — without this line the app
+  // itself is refused (khasrana's v15 incident: omitting it killed room
+  // creation in the APK within the hour). Sandboxed web contexts send
+  // the same value; the payload/rate limits below are the load-bearing
+  // protections.
+  if (origin === "null") return cb(true);
+  if (origin === "file://") return cb(true);
+  if (ALLOWED_ORIGINS.includes(origin)) return cb(true);
+  try {
+    const u = new URL(origin);
+    if ((u.protocol === "http:" || u.protocol === "https:") &&
+        (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1")) return cb(true);
+  } catch { /* fall through to refusal */ }
+  return cb(false, 403, "Forbidden origin");
+}
+
+// ---- Abuse caps (mirrors khasrana-server's SD-09/T8 guard set) ----
+// khasrana's numbers are used where it has them (MAX_ROOMS 500, 3 room
+// creates per socket, 100 messages / 10s per connection, 64 KiB max
+// payload, >10 failed joins / minute / IP closes the socket). The two
+// caps khasrana does not have — a global concurrent-connection ceiling
+// and per-IP limits — use the SHALLAH_* defaults documented in the
+// README; all are env-tunable. IPs are the socket's remoteAddress (the
+// same source khasrana uses; x-forwarded-for is never trusted).
+function envInt(name, dflt) {
+  const v = parseInt(process.env[name] || "", 10);
+  return Number.isInteger(v) && v > 0 ? v : dflt;
+}
+const MAX_ROOMS = envInt("SHALLAH_MAX_ROOMS", 500);
+const MAX_PAYLOAD = envInt("SHALLAH_MAX_PAYLOAD", 65536);
+const MSG_RATE_LIMIT = envInt("SHALLAH_MSG_RATE_LIMIT", 100);
+const MSG_RATE_WINDOW_MS = envInt("SHALLAH_MSG_RATE_WINDOW_MS", 10 * 1000);
+const MAX_CONNECTIONS = envInt("SHALLAH_MAX_CONNECTIONS", 1000);
+const MAX_CONN_PER_IP = envInt("SHALLAH_MAX_CONN_PER_IP", 50);
+const CREATE_PER_IP_LIMIT = envInt("SHALLAH_CREATE_PER_IP_LIMIT", 20);
+const CREATE_PER_IP_WINDOW_MS = envInt("SHALLAH_CREATE_PER_IP_WINDOW_MS", 10 * 60 * 1000);
+
+const connPerIp = new Map();   // ip -> live connection count
+const createsPerIp = new Map(); // ip -> [create timestamps]
+// Failed-join throttle: room codes are only 4 characters, so blind
+// code-guessing is choked off per source IP — more than 10 bad-code
+// joins inside a minute closes the offending socket.
+const joinFailures = new Map(); // ip -> [timestamps]
+function noteJoinFailure(ip) {
+  const now = Date.now();
+  const arr = (joinFailures.get(ip) || []).filter((t) => now - t < 60 * 1000);
+  arr.push(now);
+  joinFailures.set(ip, arr);
+  return arr.length > 10;
+}
+// Periodic reap so the per-IP maps cannot grow for the life of the
+// process (khasrana folds this into its unified lifecycle sweep).
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, arr] of joinFailures) {
+    const fresh = arr.filter((t) => now - t < 60 * 1000);
+    if (!fresh.length) joinFailures.delete(ip); else if (fresh.length !== arr.length) joinFailures.set(ip, fresh);
+  }
+  for (const [ip, arr] of createsPerIp) {
+    const fresh = arr.filter((t) => now - t < CREATE_PER_IP_WINDOW_MS);
+    if (!fresh.length) createsPerIp.delete(ip); else if (fresh.length !== arr.length) createsPerIp.set(ip, fresh);
+  }
+}, 60 * 1000).unref?.();
+
 const rooms = new Map();
 
 function newCode() {
@@ -160,16 +239,50 @@ const server = http.createServer((req, res) => {
     res.end("Shallah server OK — rooms: " + rooms.size);
   } else { res.writeHead(404); res.end(); }
 });
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, maxPayload: MAX_PAYLOAD, verifyClient });
 
-wss.on("connection", (ws) => {
+wss.on("connection", (ws, req) => {
+  const clientIp = (req && req.socket && req.socket.remoteAddress) || "unknown";
+  // Global + per-IP concurrent-connection caps: refuse the socket
+  // before any handler runs.
+  if (wss.clients.size > MAX_CONNECTIONS || (connPerIp.get(clientIp) || 0) >= MAX_CONN_PER_IP) {
+    console.warn("[guards] connection cap hit from " + clientIp + " — terminating socket");
+    try { ws.terminate(); } catch { }
+    return;
+  }
+  connPerIp.set(clientIp, (connPerIp.get(clientIp) || 0) + 1);
   ws.isAlive = true;
+  // REQUIRED with maxPayload: when a frame exceeds the limit the ws
+  // library emits an 'error' event on the socket and terminates just
+  // that connection — but with no 'error' listener attached, Node turns
+  // it into an uncaught exception and the whole process dies (one big
+  // frame would take every room down). Swallow per-socket errors here;
+  // the close handler below still runs the normal seat bookkeeping.
+  ws.on("error", () => { });
   ws.on("pong", () => { ws.isAlive = true; });
   let myRoom = null;
+  let roomsCreated = 0; // per-socket room-creation cap (khasrana: 3)
+  // Per-connection message-rate ceiling: every frame counts, valid or
+  // not. Legit play is a handful of messages a second at most; past
+  // the ceiling the socket is simply terminated.
+  let msgWindowStart = Date.now();
+  let msgCount = 0;
 
   ws.on("message", (raw) => {
+    const nowMs = Date.now();
+    if (nowMs - msgWindowStart >= MSG_RATE_WINDOW_MS) { msgWindowStart = nowMs; msgCount = 0; }
+    msgCount++;
+    if (msgCount > MSG_RATE_LIMIT) {
+      console.warn("[guards] message-rate ceiling hit (" + MSG_RATE_LIMIT + "/" + MSG_RATE_WINDOW_MS + "ms) — terminating a socket from " + clientIp);
+      try { ws.terminate(); } catch { }
+      return;
+    }
     let m;
     try { m = JSON.parse(raw.toString()); } catch { return; }
+    // Malformed-message guard: valid JSON that is not a plain object
+    // (null, a string, an array…) used to throw on the first m.t read
+    // and crash the process. Drop it instead.
+    if (!m || typeof m !== "object" || Array.isArray(m)) return;
     const err = (error, code) => send(ws, { t: "error", error, code: code || "err" });
 
     if (m.t === "list") {
@@ -185,6 +298,17 @@ wss.on("connection", (ws) => {
     }
 
     if (m.t === "create") {
+      // Global room cap: per-socket/per-IP caps alone let a crowd of
+      // sockets mint rooms without bound and grow the rooms map forever.
+      if (rooms.size >= MAX_ROOMS) return err("السيرفر مليان غرف دلوقتي — جرب كمان شوية.", "server-full");
+      if (roomsCreated >= 3) return err("وصلت لحد إنشاء الغرف من الاتصال ده — اقفل وافتح من جديد لو محتاج غرفة تانية.", "too-many-rooms");
+      // Per-IP room-creation cap over a time window.
+      const nowC = Date.now();
+      const recent = (createsPerIp.get(clientIp) || []).filter((t) => nowC - t < CREATE_PER_IP_WINDOW_MS);
+      if (recent.length >= CREATE_PER_IP_LIMIT) { createsPerIp.set(clientIp, recent); return err("وصلت لحد إنشاء الغرف — جرب كمان شوية.", "too-many-rooms"); }
+      recent.push(nowC);
+      createsPerIp.set(clientIp, recent);
+      roomsCreated++;
       const size = [2, 3, 4].includes(m.size) ? m.size : 2;
       const room = {
         code: newCode(), size, hostSeat: 0, phase: "lobby",
@@ -207,7 +331,10 @@ wss.on("connection", (ws) => {
 
     if (m.t === "join") {
       const room = rooms.get(String(m.code || "").toUpperCase().trim());
-      if (!room) return err("الغرفة دي مش موجودة — اتأكد من الكود.", "no-room");
+      if (!room) {
+        if (noteJoinFailure(clientIp)) { try { ws.close(); } catch { } }
+        return err("الغرفة دي مش موجودة — اتأكد من الكود.", "no-room");
+      }
       if (room.phase !== "lobby") return err("اللعبة في الغرفة دي بدأت خلاص.", "started");
       const free = room.seats.findIndex((s) => !s.name);
       if (free < 0) return err("الغرفة دي كاملة.", "full");
@@ -305,6 +432,8 @@ wss.on("connection", (ws) => {
   });
 
   ws.on("close", () => {
+    const n = (connPerIp.get(clientIp) || 1) - 1;
+    if (n > 0) connPerIp.set(clientIp, n); else connPerIp.delete(clientIp);
     if (!myRoom) return;
     const seat = seatOf(myRoom, ws);
     if (seat >= 0) {

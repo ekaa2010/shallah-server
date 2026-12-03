@@ -18,7 +18,8 @@ node test.js         # boots a throwaway server on PORT 8399 and tests it
 ```
 
 Optional env: `BOT_DELAY_MS` — how long a bot seat "thinks" before
-moving (default 900ms; tests set it to 50ms).
+moving (default 900ms; tests set it to 50ms). Security caps are
+env-tunable too — see the Security section below (`SHALLAH_*`).
 
 ## Files
 
@@ -28,6 +29,59 @@ moving (default 900ms; tests set it to 50ms).
   `chooseCard(state, playerIndex, difficulty)` returns a card id.
 - `server.js` — rooms, lobby, protocol, turn timer, rejoin.
 - `test.js` — end-to-end WebSocket tests (see below).
+- `test-origins.js` — the origin-allowlist handshake matrix (see below).
+
+## Security
+
+Hardening mirrors the خسرانة server's audit guard set (its SD-09/T8
+work); values below are the defaults, each env-tunable via the
+`SHALLAH_*` variable named.
+
+### Origin allowlist (`verifyClient`, refused with HTTP 403)
+
+A WebSocket handshake is accepted only when its `Origin` header is one
+of:
+
+- **missing** — native tooling and the Node test suites send none;
+- the literal string **`null`** — Android WebView serialises the opaque
+  `file://` origin this way; omitting it killed room creation in
+  خسرانة's APK within an hour of its v15 release, so it is load-bearing;
+- **`file://`**;
+- an exact entry of the `ALLOWED_ORIGINS` constant in `server.js`:
+  `https://ekaa2010.github.io` (GitHub Pages) and
+  `https://shallah-server.onrender.com`. Adding a future custom domain
+  is a one-line addition to that constant;
+- **localhost** — `http`/`https` on `localhost`, `127.0.0.1` or `::1`,
+  any port (development).
+
+Everything else is refused at the handshake with **403**.
+
+### Abuse caps
+
+| cap | default | env | notes |
+|---|---|---|---|
+| Global rooms | 500 | `SHALLAH_MAX_ROOMS` | خسرانة's value; creating past it returns `server-full` |
+| Rooms created per socket | 3 | — | خسرانة's per-connection cap |
+| Rooms created per IP | 20 / 10 min | `SHALLAH_CREATE_PER_IP_LIMIT`, `SHALLAH_CREATE_PER_IP_WINDOW_MS` | khasrana has no per-IP create cap; this window cap is شلّح's addition |
+| Concurrent connections (global) | 1000 | `SHALLAH_MAX_CONNECTIONS` | khasrana has no global connection ceiling; sane default chosen here |
+| Concurrent connections per IP | 50 | `SHALLAH_MAX_CONN_PER_IP` | generous on purpose — see the Render note below |
+| Message rate per connection | 100 / 10 s | `SHALLAH_MSG_RATE_LIMIT`, `SHALLAH_MSG_RATE_WINDOW_MS` | خسرانة's values; past the ceiling the socket is terminated |
+| Max message payload | 65536 bytes | `SHALLAH_MAX_PAYLOAD` | enforced by the `ws` layer (`maxPayload`) |
+| Failed joins per IP | >10 / min closes the socket | — | خسرانة's throttle; blunts blind guessing of the 4-char room codes |
+
+Malformed traffic cannot crash the process: oversized frames terminate
+only the offending socket (a per-socket `error` listener swallows the
+`ws` error event that Node would otherwise turn into an uncaught
+exception), unparseable JSON is dropped, and parsed JSON that is not a
+plain object (`null`, strings, arrays) is dropped before any field is
+read. Per-IP bookkeeping maps are reaped every minute so they cannot
+grow for the life of the process.
+
+"IP" always means the socket's `remoteAddress` — the same source
+خسرانة uses; `x-forwarded-for` is never trusted. Note that behind
+Render's router many players can share a small set of source addresses,
+which is why the per-IP caps are set generously and the load-bearing
+limits are the global and per-socket ones.
 
 ## The game (as implemented)
 
@@ -156,3 +210,9 @@ WebSockets:
    a card you don't hold (`no-card`).
 4. The public list shows a listed room and hides a private one.
 5. The turn timer auto-plays for an idle human seat.
+
+`node test-origins.js` boots the server on a local port and runs the
+origin handshake matrix with curl: `null`, `file://`, a missing Origin
+header, `https://ekaa2010.github.io`, `https://shallah-server.onrender.com`
+and `http://localhost:8080` must each upgrade (101), while
+`https://evil.example.com` must be refused (403).
